@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>STAR CATCHER — built from one prompt by an AI agent</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b0713;height:100%;overflow:hidden;
+    font-family:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;}
+  *{cursor:none !important;}
+  #wrap{position:relative;width:1920px;height:1080px;margin:0 auto;}
+  canvas{display:block;width:1920px;height:1080px;}
+  .btn{position:absolute;left:50%;transform:translateX(-50%);padding:22px 64px;
+    font-size:34px;font-weight:700;letter-spacing:2px;color:#0b0713;
+    background:#ffd23f;border:0;border-radius:16px;cursor:pointer;
+    font-family:inherit;box-shadow:0 8px 0 #b8911a;}
+  .btn:active{transform:translateX(-50%) translateY(6px);box-shadow:0 2px 0 #b8911a;}
+  #startBtn{top:760px;}
+  #againBtn{top:780px;display:none;}
+  #hint{position:absolute;left:0;right:0;bottom:26px;text-align:center;
+    color:#8f86a3;font-size:22px;letter-spacing:1px;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1920" height="1080"></canvas>
+  <button class="btn" id="startBtn">▶ &nbsp;START GAME</button>
+  <button class="btn" id="againBtn">↻ &nbsp;PLAY AGAIN</button>
+  <div id="hint">Move with MOUSE or ← → arrow keys &nbsp;•&nbsp; Catch stars +10 &nbsp;•&nbsp; Gold star +25 &nbsp;•&nbsp; Dodge bombs!</div>
+</div>
+<script>
+"use strict";
+// STAR CATCHER — a tiny browser game built from ONE prompt:
+// "Build a tiny browser game called STAR CATCHER: a neon arcade catcher —
+//  move the basket with mouse or arrow keys, catch falling stars for points,
+//  dodge bombs, 60 seconds on the clock, win at 150 points, with start and
+//  restart buttons and a live score."
+//
+// Goal: reach 150 points before the 60-second clock runs out.
+// Rules: star +10, gold star +25, bomb -1 life (3 lives). Win at 150 pts.
+// Lose at 0 lives, or at 0:00 with fewer than 150 points.
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1920, H = 1080;
+const qs = new URLSearchParams(location.search);
+const AUTOPLAY = qs.get('autoplay') === '1';
+const FAST = qs.get('fast') === '1';
+const GOAL = 150, TIME_LIMIT = 60, MAX_LIVES = 3;
+
+const basket = { x: W / 2, y: 960, w: 260, h: 46, speed: 22 };
+let items = [], parts = [], score = 0, lives = MAX_LIVES, timeLeft = TIME_LIMIT;
+let state = 'menu'; // menu | playing | won | lost
+let last = performance.now(), spawnTimer = 0, elapsed = 0;
+let keys = {};
+let mouseX = null;
+
+function spawn() {
+  const r = Math.random();
+  // Fewer bombs in fast/autoplay demo mode so the run reliably reaches the goal.
+  const bombP = FAST ? 0.10 : 0.22;
+  const kind = r < 0.12 ? 'gold' : r < 0.12 + bombP ? 'bomb' : 'star';
+  items.push({
+    kind,
+    x: 80 + Math.random() * (W - 160),
+    y: -60,
+    vy: (FAST ? 620 : 380) + Math.random() * 260,
+    vx: (Math.random() - 0.5) * 120,
+    rot: Math.random() * Math.PI * 2,
+    vr: (Math.random() - 0.5) * 4,
+    size: kind === 'gold' ? 52 : kind === 'bomb' ? 56 : 44
+  });
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = 120 + Math.random() * 380;
+    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: 0.6 + Math.random() * 0.5, color, size: 5 + Math.random() * 9 });
+  }
+}
+
+function drawStar(x, y, r, rot, color) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  ctx.fillStyle = color; ctx.shadowColor = color; ctx.shadowBlur = 30;
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rr = i % 2 === 0 ? r : r * 0.45;
+    const a = -Math.PI / 2 + i * Math.PI / 5;
+    ctx[i === 0 ? 'moveTo' : 'lineTo'](Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath(); ctx.fill(); ctx.restore();
+}
+
+function drawBomb(x, y, r, rot) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  ctx.fillStyle = '#2a2a35'; ctx.strokeStyle = '#ff5470'; ctx.lineWidth = 6;
+  ctx.shadowColor = '#ff5470'; ctx.shadowBlur = 26;
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#ff5470';
+  ctx.fillRect(-r * 0.55, -r * 0.55, r * 1.1, r * 1.1);
+  ctx.fillStyle = '#ffd23f';
+  ctx.beginPath(); ctx.arc(r * 0.5, -r * 0.5, 9, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#160a2e'); g.addColorStop(0.6, '#0b0713'); g.addColorStop(1, '#1a0b2e');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  for (let i = 0; i < 90; i++) {
+    const sx = (i * 613) % W, sy = (i * 977) % H, s = (i % 3) + 1;
+    ctx.globalAlpha = 0.25 + (i % 5) * 0.12;
+    ctx.fillRect(sx, sy, s, s);
+  }
+  ctx.globalAlpha = 1;
+  // neon floor
+  ctx.fillStyle = '#c41c83'; ctx.fillRect(0, 1024, W, 6);
+  ctx.fillStyle = 'rgba(196,28,131,0.25)'; ctx.fillRect(0, 1030, W, 50);
+}
+
+function drawHUD() {
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#ffffff'; ctx.font = '700 54px "JetBrains Mono", monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('SCORE  ' + score, 48, 84);
+  ctx.fillStyle = '#ffd23f';
+  ctx.fillText('GOAL ' + GOAL, 48, 150);
+  // progress bar
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  ctx.fillRect(48, 176, 420, 18);
+  ctx.fillStyle = '#ffd23f';
+  ctx.fillRect(48, 176, 420 * Math.min(1, score / GOAL), 18);
+  // timer centre
+  ctx.textAlign = 'center';
+  ctx.fillStyle = timeLeft <= 10 ? '#ff5470' : '#ffffff';
+  ctx.font = '700 72px "JetBrains Mono", monospace';
+  ctx.fillText(Math.ceil(timeLeft) + 's', W / 2, 92);
+  // lives right
+  ctx.textAlign = 'right'; ctx.font = '700 54px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#ff5470';
+  let hearts = '';
+  for (let i = 0; i < MAX_LIVES; i++) hearts += i < lives ? '♥ ' : '♡ ';
+  ctx.fillText(hearts, W - 48, 84);
+  ctx.fillStyle = '#8f86a3'; ctx.font = '28px "JetBrains Mono", monospace';
+  ctx.fillText('LIVES', W - 48, 130);
+}
+
+function drawBasket() {
+  const x = basket.x - basket.w / 2, y = basket.y;
+  ctx.save();
+  ctx.shadowColor = '#ffd23f'; ctx.shadowBlur = 34;
+  ctx.fillStyle = '#ffd23f';
+  ctx.beginPath();
+  ctx.moveTo(x, y); ctx.lineTo(x + basket.w, y);
+  ctx.lineTo(x + basket.w - 26, y + basket.h); ctx.lineTo(x + 26, y + basket.h);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#c41c83';
+  ctx.fillRect(x + 14, y + 8, basket.w - 28, 8);
+}
+
+function drawMenu() {
+  drawBackground();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd23f';
+  ctx.font = '700 150px "JetBrains Mono", monospace';
+  ctx.shadowColor = '#c41c83'; ctx.shadowBlur = 60;
+  ctx.fillText('★ STAR CATCHER ★', W / 2, 330);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#ffffff'; ctx.font = '44px "JetBrains Mono", monospace';
+  ctx.fillText('Catch the falling stars. Dodge the bombs.', W / 2, 440);
+  ctx.fillStyle = '#8f86a3'; ctx.font = '36px "JetBrains Mono", monospace';
+  ctx.fillText('Star +10  •  Gold star +25  •  Bomb −1 life', W / 2, 510);
+  ctx.fillText('Reach 150 points in 60 seconds to WIN', W / 2, 570);
+  ctx.fillStyle = '#c41c83'; ctx.font = '700 30px "JetBrains Mono", monospace';
+  ctx.fillText('BUILT FROM ONE PROMPT BY AN AI AGENT', W / 2, 680);
+}
+
+function drawEnd(won) {
+  drawBackground();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = won ? '#ffd23f' : '#ff5470';
+  ctx.font = '700 140px "JetBrains Mono", monospace';
+  ctx.shadowColor = won ? '#ffd23f' : '#ff5470'; ctx.shadowBlur = 60;
+  ctx.fillText(won ? '★ YOU WIN! ★' : 'GAME OVER', W / 2, 380);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#ffffff'; ctx.font = '56px "JetBrains Mono", monospace';
+  ctx.fillText('Final score: ' + score + '  •  ' + (won ? 'Goal reached!' : 'Goal was ' + GOAL),
+    W / 2, 500);
+  ctx.fillStyle = '#8f86a3'; ctx.font = '36px "JetBrains Mono", monospace';
+  ctx.fillText(won ? 'The agent built it. You beat it. Now build yours.'
+                   : 'So close — hit PLAY AGAIN and catch them all.',
+    W / 2, 580);
+}
+
+function step(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (state === 'playing') {
+    elapsed += dt;
+    timeLeft = Math.max(0, TIME_LIMIT - elapsed);
+    // move basket: autoplay AI, mouse, or keys
+    if (AUTOPLAY) {
+      // Dodge first: a bomb falling onto the basket's neighbourhood wins over chasing.
+      let threat = null;
+      for (const it of items) {
+        if (it.kind === 'bomb' && it.y > 420 && it.y < basket.y + 40 &&
+            Math.abs(it.x - basket.x) < 260) { threat = it; break; }
+      }
+      if (threat) {
+        const dir = threat.x >= basket.x ? -1 : 1;
+        basket.x += dir * 34;
+      } else {
+        let target = null, bestY = -1;
+        for (const it of items) {
+          if (it.kind !== 'bomb' && it.y > bestY && it.y > 0) { bestY = it.y; target = it; }
+        }
+        if (target) {
+          const dx = target.x - basket.x;
+          basket.x += Math.max(-34, Math.min(34, dx * 0.4));
+        }
+      }
+    } else if (mouseX !== null) {
+      basket.x += (mouseX - basket.x) * 0.3;
+    }
+    if (keys['ArrowLeft']) basket.x -= basket.speed;
+    if (keys['ArrowRight']) basket.x += basket.speed;
+    basket.x = Math.max(basket.w / 2, Math.min(W - basket.w / 2, basket.x));
+    // spawn
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawn();
+      spawnTimer = FAST ? 0.32 : 0.85;
+    }
+    // items
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      it.y += it.vy * dt; it.x += it.vx * dt; it.rot += it.vr * dt;
+      const caught = it.y + it.size > basket.y && it.y < basket.y + basket.h &&
+        Math.abs(it.x - basket.x) < basket.w / 2 + it.size * 0.4;
+      if (caught) {
+        if (it.kind === 'bomb') {
+          lives--;
+          burst(it.x, it.y, '#ff5470', 26);
+          if (lives <= 0) { state = 'lost'; showAgain(); }
+        } else {
+          score += it.kind === 'gold' ? 25 : 10;
+          burst(it.x, it.y, it.kind === 'gold' ? '#ffd23f' : '#7ee7ff', 18);
+          if (score >= GOAL) { state = 'won'; showAgain(); }
+        }
+        items.splice(i, 1);
+      } else if (it.y > H + 80) {
+        items.splice(i, 1);
+      }
+    }
+    if (timeLeft <= 0 && state === 'playing') {
+      state = score >= GOAL ? 'won' : 'lost';
+      showAgain();
+    }
+  }
+  // particles
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 500 * dt; p.life -= dt;
+    if (p.life <= 0) parts.splice(i, 1);
+  }
+  // render
+  drawBackground();
+  if (state === 'menu') drawMenu();
+  else {
+    for (const it of items) {
+      if (it.kind === 'bomb') drawBomb(it.x, it.y, it.size, it.rot);
+      else drawStar(it.x, it.y, it.size, it.rot, it.kind === 'gold' ? '#ffd23f' : '#7ee7ff');
+    }
+    for (const p of parts) {
+      ctx.globalAlpha = Math.max(0, p.life);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    }
+    ctx.globalAlpha = 1;
+    drawBasket();
+    drawHUD();
+    if (state === 'won' || state === 'lost') drawEnd(state === 'won');
+  }
+  requestAnimationFrame(step);
+}
+
+function showAgain() {
+  document.getElementById('againBtn').style.display = 'block';
+}
+function startGame() {
+  items = []; parts = []; score = 0; lives = MAX_LIVES;
+  elapsed = 0; timeLeft = TIME_LIMIT; spawnTimer = 0;
+  document.getElementById('startBtn').style.display = 'none';
+  document.getElementById('againBtn').style.display = 'none';
+  state = 'playing';
+}
+
+document.getElementById('startBtn').addEventListener('click', startGame);
+document.getElementById('againBtn').addEventListener('click', startGame);
+addEventListener('keydown', e => { keys[e.key] = true; if (e.key === ' ') startGame(); });
+addEventListener('keyup', e => { keys[e.key] = false; });
+addEventListener('mousemove', e => {
+  const r = cv.getBoundingClientRect();
+  mouseX = (e.clientX - r.left) / r.width * W;
+});
+if (AUTOPLAY) setTimeout(startGame, 1200);
+requestAnimationFrame(step);
+</script>
+</body>
+</html>
